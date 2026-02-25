@@ -54,6 +54,20 @@ python src/main.py --adapter wecom-pc
 2. 将企业微信窗口保持前台（首次运行便于控件定位）。
 3. 若控件命名与默认版本不一致，请在 `windows_wecom_adapter.py` 中按 UI 文本微调匹配关键字。
 
+
+## 微信升级后控件变更快速定位工具
+
+已提供两种方式快速定位新控件：
+
+1. GUI 中点击 **“导出控件快照”** 按钮，会导出 `wecom_controls_snapshot.txt`。
+2. 命令行执行：
+
+```bash
+PYTHONPATH=src python scripts/inspect_wecom_controls.py --out wecom_controls_snapshot.txt
+```
+
+快照中包含每个控件的 `name / control_type / class_name / automation_id / rect`，可用于快速更新匹配规则。
+
 ## EXE 打包（Windows）
 
 ### 方法一：双击脚本

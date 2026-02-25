@@ -76,12 +76,10 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
     def poll_friend_requests(self) -> Sequence[FriendRequestEvent]:
         if not self._main_win:
             return []
-        # 常见入口关键字：新的客户/新的朋友
         texts = self._read_descendants_text(max_items=200)
         if not any("新的" in t and ("客户" in t or "朋友" in t) for t in texts):
             return []
 
-        # 提取“验证信息”类文本作为 greeting
         requests: list[FriendRequestEvent] = []
         for t in texts:
             if "验证" in t and len(t) > 4:
@@ -92,7 +90,6 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
     def approve_friend_request(self, request: FriendRequestEvent) -> bool:
         if not self._main_win:
             return False
-        # 尝试点击“通过”按钮
         for btn in ["通过", "接受", "同意"]:
             try:
                 control = self._main_win.child_window(title=btn, control_type="Button")
@@ -130,7 +127,6 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         if not self._main_win:
             return []
 
-        # 尝试从界面文本提取可见联系人并写入缓存
         texts = self._read_descendants_text(max_items=300)
         parsed: list[Contact] = []
         for t in texts:
@@ -146,6 +142,44 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         if result:
             self._save_contact_cache(result)
         return result
+
+    def export_control_snapshot(self, output_path: str = "wecom_controls_snapshot.txt") -> str:
+        """导出当前企业微信窗口控件树，便于升级后快速定位控件。"""
+        if not self._main_win:
+            self.connect()
+
+        rows: list[str] = []
+        rows.append(f"window_regex={self.window_title_regex}")
+        rows.append(f"snapshot_time={time.strftime('%Y-%m-%d %H:%M:%S')}")
+        rows.append("-" * 80)
+
+        descendants = self._main_win.descendants()[:1200]
+        for idx, control in enumerate(descendants, start=1):
+            name = ""
+            control_type = ""
+            class_name = ""
+            automation_id = ""
+            rectangle = ""
+            try:
+                info = getattr(control, "element_info", None)
+                if info:
+                    name = (info.name or "").strip()
+                    control_type = (info.control_type or "").strip()
+                    class_name = (info.class_name or "").strip()
+                    automation_id = (info.automation_id or "").strip()
+                    rectangle = str(getattr(info, "rectangle", ""))
+            except Exception:
+                pass
+
+            if not any([name, control_type, class_name, automation_id]):
+                continue
+            rows.append(
+                f"[{idx:04d}] name={name!r} | type={control_type!r} | class={class_name!r} | auto_id={automation_id!r} | rect={rectangle}"
+            )
+
+        path = Path(output_path)
+        path.write_text("\n".join(rows), encoding="utf-8")
+        return str(path.resolve())
 
     def _read_descendants_text(self, max_items: int) -> list[str]:
         texts: list[str] = []

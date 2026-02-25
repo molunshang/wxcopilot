@@ -60,6 +60,7 @@ class AppUI:
         control = ttk.Frame(left)
         control.pack(fill=tk.X)
         ttk.Button(control, text="刷新列表", command=self._reload_contacts).pack(side=tk.LEFT)
+        ttk.Button(control, text="导出控件快照", command=self._export_control_snapshot).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(left, text="群发消息内容").pack(anchor=tk.W, pady=(8, 0))
         self.bulk_msg_text = tk.Text(left, height=6)
@@ -99,6 +100,19 @@ class AppUI:
             self.contacts_by_id[text] = c.contact_id
             self.contact_list.insert(tk.END, text)
         self._append_log(f"已加载联系人/群：{len(contacts)}")
+
+
+    def _export_control_snapshot(self) -> None:
+        exporter = getattr(self.bot.adapter, "export_control_snapshot", None)
+        if exporter is None:
+            messagebox.showwarning("提示", "当前适配器不支持控件快照导出")
+            return
+        try:
+            output = exporter()
+            self._append_log(f"控件快照已导出: {output}")
+            messagebox.showinfo("完成", f"控件快照已导出:\n{output}")
+        except Exception as exc:
+            messagebox.showerror("导出失败", str(exc))
 
     def _send_bulk(self) -> None:
         msg = self.bulk_msg_text.get("1.0", tk.END).strip()
