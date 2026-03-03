@@ -55,6 +55,25 @@ python src/main.py --adapter wecom-pc
 3. 若控件命名与默认版本不一致，请在 `windows_wecom_adapter.py` 中按 UI 文本微调匹配关键字。
 
 
+
+## 联系人/群获取方案（避免控件抓取不全）
+
+`WindowsWeComAdapter.list_contacts()` 已改为优先读取**本地数据库**：
+
+1. 扫描企业微信常见数据目录下的 SQLite 数据库（可通过环境变量 `WXCOPILOT_WECOM_DB_ROOT` 指定目录）。
+2. 自动识别疑似联系人/群表并提取联系人和群。
+3. 再回退到本地缓存与控件文本兜底。
+
+这样在企业微信升级、UI 控件变化时，联系人/群列表通常仍能保持完整。
+
+可导出数据库扫描报告帮助定位表结构：
+
+```bash
+PYTHONPATH=src python scripts/inspect_wecom_contact_db.py --out wecom_contact_db_scan_report.txt
+```
+
+GUI 也提供“导出DB扫描报告”按钮。
+
 ## 微信升级后控件变更快速定位工具
 
 已提供两种方式快速定位新控件：

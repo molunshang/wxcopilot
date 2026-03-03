@@ -61,6 +61,7 @@ class AppUI:
         control.pack(fill=tk.X)
         ttk.Button(control, text="刷新列表", command=self._reload_contacts).pack(side=tk.LEFT)
         ttk.Button(control, text="导出控件快照", command=self._export_control_snapshot).pack(side=tk.LEFT, padx=6)
+        ttk.Button(control, text="导出DB扫描报告", command=self._export_db_scan_report).pack(side=tk.LEFT, padx=6)
 
         ttk.Label(left, text="群发消息内容").pack(anchor=tk.W, pady=(8, 0))
         self.bulk_msg_text = tk.Text(left, height=6)
@@ -111,6 +112,18 @@ class AppUI:
             output = exporter()
             self._append_log(f"控件快照已导出: {output}")
             messagebox.showinfo("完成", f"控件快照已导出:\n{output}")
+        except Exception as exc:
+            messagebox.showerror("导出失败", str(exc))
+
+    def _export_db_scan_report(self) -> None:
+        exporter = getattr(self.bot.adapter, "export_contact_db_scan_report", None)
+        if exporter is None:
+            messagebox.showwarning("提示", "当前适配器不支持DB扫描报告导出")
+            return
+        try:
+            output = exporter()
+            self._append_log(f"DB扫描报告已导出: {output}")
+            messagebox.showinfo("完成", f"DB扫描报告已导出:\n{output}")
         except Exception as exc:
             messagebox.showerror("导出失败", str(exc))
 

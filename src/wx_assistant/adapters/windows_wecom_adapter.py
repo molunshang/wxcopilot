@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import os
 import platform
 import re
+import sqlite3
 import time
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Sequence
 
 from .base import ChatPlatformAdapter, Contact, FriendRequestEvent, MessageEvent
@@ -17,15 +20,12 @@ except Exception:  # pywinauto is optional outside Windows
 
 
 class WindowsWeComAdapter(ChatPlatformAdapter):
-    """企业微信 Windows 可实战适配器（基于 pywinauto）。
+    """企业微信 Windows 可实战适配器（基于 pywinauto + 本地数据库读取）。
 
-    默认通过控件文本匹配方式完成常见动作：
-    - 监听会话列表中新消息（去重）
-    - 自动通过好友请求（通过“新的客户/好友”页）
-    - 搜索联系人并发送消息
-    - 获取联系人（优先读取缓存）
-
-    注意：不同企业微信版本控件名略有差异，必要时可按实际 UI 调整匹配文本。
+    联系人获取策略（按优先级）：
+    1) 读取企业微信本地数据库（更完整）
+    2) 读取本地缓存
+    3) UI 控件文本兜底
     """
 
     def __init__(self, window_title_regex: str = ".*企业微信.*") -> None:
@@ -121,9 +121,15 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
             return False
 
     def list_contacts(self) -> Sequence[Contact]:
+        db_contacts = self._read_contacts_from_local_db()
+        if db_contacts:
+            self._save_contact_cache(db_contacts)
+            return db_contacts
+
         contacts = self._read_contact_cache()
         if contacts:
             return contacts
+
         if not self._main_win:
             return []
 
@@ -134,8 +140,7 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
                 continue
             if re.search(r"[\d@:/\\]", t):
                 continue
-            is_group = "群" in t or "项目" in t
-            parsed.append(Contact(contact_id=t, name=t, is_group=is_group))
+            parsed.append(Contact(contact_id=t, name=t, is_group=self._looks_like_group(t)))
 
         unique: dict[str, Contact] = {c.contact_id: c for c in parsed}
         result = list(unique.values())[:200]
@@ -181,6 +186,157 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         path.write_text("\n".join(rows), encoding="utf-8")
         return str(path.resolve())
 
+    def export_contact_db_scan_report(self, output_path: str = "wecom_contact_db_scan_report.txt") -> str:
+        """导出本地数据库扫描报告，便于定位企业微信升级后的联系人表结构。"""
+        rows: list[str] = []
+        rows.append(f"scan_time={time.strftime('%Y-%m-%d %H:%M:%S')}")
+        rows.append("-" * 80)
+        for db_file in self._candidate_db_files():
+            rows.append(f"DB: {db_file}")
+            try:
+                for table, columns in self._list_tables_and_columns(db_file):
+                    rows.append(f"  table={table} columns={','.join(columns)}")
+            except Exception as exc:
+                rows.append(f"  error={exc}")
+        path = Path(output_path)
+        path.write_text("\n".join(rows), encoding="utf-8")
+        return str(path.resolve())
+
+    def _read_contacts_from_local_db(self) -> list[Contact]:
+        contacts: dict[str, Contact] = {}
+        for db_file in self._candidate_db_files():
+            try:
+                for table, columns in self._list_tables_and_columns(db_file):
+                    table_l = table.lower()
+                    cols_l = [c.lower() for c in columns]
+                    looks_like_contact_table = (
+                        any(k in table_l for k in ["contact", "buddy", "friend", "member", "user"])
+                        or ("nickname" in cols_l and ("userid" in cols_l or "wxid" in cols_l or "username" in cols_l))
+                    )
+                    looks_like_group_table = any(k in table_l for k in ["chatroom", "group"])
+                    if not (looks_like_contact_table or looks_like_group_table):
+                        continue
+
+                    id_col = self._pick_column(columns, ["userid", "wxid", "username", "id", "chatroomid", "groupid"])
+                    name_col = self._pick_column(columns, ["remark", "nickname", "name", "displayname", "alias"])
+                    if not id_col and not name_col:
+                        continue
+
+                    select_cols = [c for c in [id_col, name_col] if c]
+                    if not select_cols:
+                        continue
+                    query = f"SELECT {', '.join(select_cols)} FROM [{table}] LIMIT 3000"
+                    rows = self._query_sqlite_rows(db_file, query)
+
+                    for row in rows:
+                        raw_id = ""
+                        raw_name = ""
+                        if id_col and name_col and len(row) >= 2:
+                            raw_id = str(row[0] or "").strip()
+                            raw_name = str(row[1] or "").strip()
+                        elif id_col and len(row) >= 1:
+                            raw_id = str(row[0] or "").strip()
+                            raw_name = raw_id
+                        elif name_col and len(row) >= 1:
+                            raw_name = str(row[0] or "").strip()
+                            raw_id = raw_name
+
+                        clean_name = self._clean_contact_text(raw_name)
+                        clean_id = self._clean_contact_text(raw_id)
+                        if not clean_name:
+                            continue
+                        if len(clean_name) < 2 or len(clean_name) > 40:
+                            continue
+                        if self._is_noise_text(clean_name):
+                            continue
+                        contact_id = clean_id or clean_name
+                        is_group = looks_like_group_table or self._looks_like_group(clean_name)
+                        contacts[contact_id] = Contact(contact_id=contact_id, name=clean_name, is_group=is_group)
+            except Exception:
+                continue
+
+        result = list(contacts.values())
+        result.sort(key=lambda x: (x.is_group, x.name))
+        return result[:2000]
+
+    def _candidate_db_files(self) -> list[Path]:
+        roots: list[Path] = []
+        user_home = Path.home()
+        roots.append(user_home / "Documents" / "WXWork")
+        roots.append(user_home / "AppData" / "Roaming" / "Tencent" / "WXWork")
+        roots.append(user_home / "AppData" / "Local" / "Tencent" / "WeCom")
+
+        env_override = os.getenv("WXCOPILOT_WECOM_DB_ROOT")
+        if env_override:
+            roots.append(Path(env_override))
+
+        db_files: list[Path] = []
+        for root in roots:
+            if not root.exists():
+                continue
+            for pattern in ["*.db", "*.sqlite", "*.sqlite3"]:
+                db_files.extend(root.rglob(pattern))
+
+        filtered: list[Path] = []
+        for p in db_files:
+            text = str(p).lower()
+            if any(k in text for k in ["contact", "msg", "im", "profile", "chat", "wework", "wxwork"]):
+                filtered.append(p)
+        unique = sorted({x.resolve() for x in filtered if x.is_file()})
+        return unique[:200]
+
+    def _list_tables_and_columns(self, db_path: Path) -> list[tuple[str, list[str]]]:
+        with self._open_sqlite_copy(db_path) as conn:
+            tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+            result: list[tuple[str, list[str]]] = []
+            for (name,) in tables:
+                if not name:
+                    continue
+                try:
+                    col_rows = conn.execute(f"PRAGMA table_info([{name}])").fetchall()
+                    columns = [str(x[1]) for x in col_rows if len(x) > 1]
+                    result.append((str(name), columns))
+                except sqlite3.DatabaseError:
+                    continue
+            return result
+
+    def _query_sqlite_rows(self, db_path: Path, query: str) -> list[tuple]:
+        with self._open_sqlite_copy(db_path) as conn:
+            return conn.execute(query).fetchmany(3000)
+
+    def _open_sqlite_copy(self, db_path: Path):
+        # 企业微信运行时 DB 可能被锁，先复制再读。
+        with NamedTemporaryFile(prefix="wxcopilot_", suffix=".db", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            tmp_path.write_bytes(db_path.read_bytes())
+            conn = sqlite3.connect(str(tmp_path))
+            return _SQLiteConnContext(conn, tmp_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _pick_column(columns: list[str], preferred: list[str]) -> str | None:
+        mapping = {c.lower(): c for c in columns}
+        for name in preferred:
+            if name in mapping:
+                return mapping[name]
+        return None
+
+    @staticmethod
+    def _clean_contact_text(text: str) -> str:
+        return re.sub(r"\s+", " ", text).strip()
+
+    @staticmethod
+    def _is_noise_text(text: str) -> bool:
+        if re.search(r"https?://|[{}<>]", text):
+            return True
+        if text in {"消息", "通讯录", "工作台", "我", "搜索"}:
+            return True
+        return False
+
     def _read_descendants_text(self, max_items: int) -> list[str]:
         texts: list[str] = []
         try:
@@ -201,7 +357,7 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
 
     @staticmethod
     def _looks_like_group(name: str) -> bool:
-        return any(mark in name for mark in ["群", "项目", "通知", "公告"])
+        return any(mark in name for mark in ["群", "项目", "通知", "公告", "chatroom"])
 
     def _read_contact_cache(self) -> list[Contact]:
         if not self._contact_cache_file.exists():
@@ -218,3 +374,16 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
     def _save_contact_cache(self, contacts: Sequence[Contact]) -> None:
         rows = [f"{c.contact_id}\t{c.name}\t{1 if c.is_group else 0}" for c in contacts]
         self._contact_cache_file.write_text("\n".join(rows), encoding="utf-8")
+
+
+class _SQLiteConnContext:
+    def __init__(self, conn: sqlite3.Connection, db_copy: Path) -> None:
+        self.conn = conn
+        self.db_copy = db_copy
+
+    def __enter__(self) -> sqlite3.Connection:
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.conn.close()
+        self.db_copy.unlink(missing_ok=True)
