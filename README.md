@@ -64,9 +64,15 @@ python src/main.py --adapter wecom-pc
 2. 自动识别疑似联系人/群表并提取联系人和群。
 3. 再回退到本地缓存与控件文本兜底。
 
+若数据库加密：
+
+- 程序支持**可插拔解密**（SQLCipher），但仅支持你**显式提供密钥**。
+- 通过环境变量传入：`WXCOPILOT_WECOM_DB_KEY`。
+- 不包含、也不会实现自动提取系统密钥功能（合规与安全原因）。
+
 这样在企业微信升级、UI 控件变化时，联系人/群列表通常仍能保持完整。
 
-可导出数据库扫描报告帮助定位表结构：
+可导出数据库扫描报告帮助定位表结构及是否疑似加密：
 
 ```bash
 PYTHONPATH=src python scripts/inspect_wecom_contact_db.py --out wecom_contact_db_scan_report.txt

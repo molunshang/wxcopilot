@@ -7,7 +7,7 @@ import sqlite3
 import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from typing import Sequence
+from typing import Callable, Sequence
 
 from .base import ChatPlatformAdapter, Contact, FriendRequestEvent, MessageEvent
 
@@ -18,12 +18,20 @@ except Exception:  # pywinauto is optional outside Windows
     Application = None
     send_keys = None
 
+try:
+    from pysqlcipher3 import dbapi2 as sqlcipher  # optional
+except Exception:
+    sqlcipher = None
+
+
+DbKeyProvider = Callable[[], str | None]
+
 
 class WindowsWeComAdapter(ChatPlatformAdapter):
-    """企业微信 Windows 可实战适配器（基于 pywinauto + 本地数据库读取）。
+    """企业微信 Windows 可实战适配器（pywinauto + 可插拔DB解密）。
 
     联系人获取策略（按优先级）：
-    1) 读取企业微信本地数据库（更完整）
+    1) 读取本地数据库（支持显式提供密钥）
     2) 读取本地缓存
     3) UI 控件文本兜底
     """
@@ -34,6 +42,10 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         self._main_win = None
         self._seen_message_keys: set[str] = set()
         self._contact_cache_file = Path("wecom_contacts_cache.txt")
+        self._db_key_provider: DbKeyProvider = self._default_key_provider
+
+    def set_db_key_provider(self, provider: DbKeyProvider) -> None:
+        self._db_key_provider = provider
 
     def connect(self) -> None:
         if platform.system() != "Windows":
@@ -149,7 +161,6 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         return result
 
     def export_control_snapshot(self, output_path: str = "wecom_controls_snapshot.txt") -> str:
-        """导出当前企业微信窗口控件树，便于升级后快速定位控件。"""
         if not self._main_win:
             self.connect()
 
@@ -187,13 +198,15 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         return str(path.resolve())
 
     def export_contact_db_scan_report(self, output_path: str = "wecom_contact_db_scan_report.txt") -> str:
-        """导出本地数据库扫描报告，便于定位企业微信升级后的联系人表结构。"""
         rows: list[str] = []
         rows.append(f"scan_time={time.strftime('%Y-%m-%d %H:%M:%S')}")
+        rows.append("提示: 若报告显示 encrypted_like=True，请通过环境变量 WXCOPILOT_WECOM_DB_KEY 显式提供密钥。")
         rows.append("-" * 80)
         for db_file in self._candidate_db_files():
             rows.append(f"DB: {db_file}")
             try:
+                encrypted_like = self._is_likely_encrypted_sqlite(db_file)
+                rows.append(f"  encrypted_like={encrypted_like}")
                 for table, columns in self._list_tables_and_columns(db_file):
                     rows.append(f"  table={table} columns={','.join(columns)}")
             except Exception as exc:
@@ -223,8 +236,6 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
                         continue
 
                     select_cols = [c for c in [id_col, name_col] if c]
-                    if not select_cols:
-                        continue
                     query = f"SELECT {', '.join(select_cols)} FROM [{table}] LIMIT 3000"
                     rows = self._query_sqlite_rows(db_file, query)
 
@@ -286,7 +297,7 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
         return unique[:200]
 
     def _list_tables_and_columns(self, db_path: Path) -> list[tuple[str, list[str]]]:
-        with self._open_sqlite_copy(db_path) as conn:
+        with self._open_db_connection(db_path) as conn:
             tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
             result: list[tuple[str, list[str]]] = []
             for (name,) in tables:
@@ -296,16 +307,21 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
                     col_rows = conn.execute(f"PRAGMA table_info([{name}])").fetchall()
                     columns = [str(x[1]) for x in col_rows if len(x) > 1]
                     result.append((str(name), columns))
-                except sqlite3.DatabaseError:
+                except Exception:
                     continue
             return result
 
     def _query_sqlite_rows(self, db_path: Path, query: str) -> list[tuple]:
-        with self._open_sqlite_copy(db_path) as conn:
+        with self._open_db_connection(db_path) as conn:
             return conn.execute(query).fetchmany(3000)
 
+    def _open_db_connection(self, db_path: Path):
+        key = self._db_key_provider() if self._db_key_provider else None
+        if key and sqlcipher is not None:
+            return self._open_sqlcipher_copy(db_path, key)
+        return self._open_sqlite_copy(db_path)
+
     def _open_sqlite_copy(self, db_path: Path):
-        # 企业微信运行时 DB 可能被锁，先复制再读。
         with NamedTemporaryFile(prefix="wxcopilot_", suffix=".db", delete=False) as tmp:
             tmp_path = Path(tmp.name)
         try:
@@ -316,6 +332,36 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             raise
+
+    def _open_sqlcipher_copy(self, db_path: Path, key: str):
+        with NamedTemporaryFile(prefix="wxcopilot_cipher_", suffix=".db", delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+        try:
+            tmp_path.write_bytes(db_path.read_bytes())
+            conn = sqlcipher.connect(str(tmp_path))
+            escaped = key.replace("'", "''")
+            conn.execute(f"PRAGMA key='{escaped}'")
+            conn.execute("SELECT count(*) FROM sqlite_master")
+            return _SQLiteConnContext(conn, tmp_path)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    @staticmethod
+    def _default_key_provider() -> str | None:
+        key = os.getenv("WXCOPILOT_WECOM_DB_KEY", "").strip()
+        return key or None
+
+    def _is_likely_encrypted_sqlite(self, db_path: Path) -> bool:
+        try:
+            with self._open_sqlite_copy(db_path) as conn:
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+                return False
+        except sqlite3.DatabaseError:
+            return True
+        except Exception:
+            return False
 
     @staticmethod
     def _pick_column(columns: list[str], preferred: list[str]) -> str | None:
@@ -377,11 +423,11 @@ class WindowsWeComAdapter(ChatPlatformAdapter):
 
 
 class _SQLiteConnContext:
-    def __init__(self, conn: sqlite3.Connection, db_copy: Path) -> None:
+    def __init__(self, conn, db_copy: Path) -> None:
         self.conn = conn
         self.db_copy = db_copy
 
-    def __enter__(self) -> sqlite3.Connection:
+    def __enter__(self):
         return self.conn
 
     def __exit__(self, exc_type, exc, tb) -> None:

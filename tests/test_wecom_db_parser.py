@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from wx_assistant.adapters.windows_wecom_adapter import WindowsWeComAdapter
@@ -14,6 +15,12 @@ class WeComDbParserTestCase(unittest.TestCase):
         self.assertTrue(WindowsWeComAdapter._is_noise_text("https://example.com"))
         self.assertTrue(WindowsWeComAdapter._is_noise_text("消息"))
         self.assertFalse(WindowsWeComAdapter._is_noise_text("张三"))
+
+    def test_default_key_provider(self) -> None:
+        os.environ["WXCOPILOT_WECOM_DB_KEY"] = "test-key"
+        self.assertEqual(WindowsWeComAdapter._default_key_provider(), "test-key")
+        del os.environ["WXCOPILOT_WECOM_DB_KEY"]
+        self.assertIsNone(WindowsWeComAdapter._default_key_provider())
 
 
 if __name__ == "__main__":
